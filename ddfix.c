@@ -106,6 +106,7 @@ static i32 cfgFill;       /* 0 keep 4:3 (pillarbox), 1 stretch to whole monitor 
 static i32 cfgMaxFps;     /* 0 = unlimited */
 static i32 cfgLog;
 static i32 cfgClear;
+static i32 cfgRestoreMouse;
 static i32 cfgPresent;    /* 0 auto, 1 ddraw Blt, 2 GDI StretchBlt */
 static i32 gUseGdi;
 static i32 cfgZBits;      /* 0 = leave the game's choice, else 16/24/32 */
@@ -117,7 +118,7 @@ static void *gHwnd;
 static void *gPrimary;
 static void *gBackbuf;
 static i32 gClearFrames;
-static i32 gLastVx = -1, gLastVy = -1;
+static i32 gLastVx = -1, gLastVy = -1, gLastInside;
 
 /* --------------------------------------------------------------- utility */
 
@@ -289,6 +290,7 @@ static i32 WINAPI hk_GetCursorPos(POINT *p)
     if (ok && p) {
         real_to_virt(r.x, r.y, &p->x, &p->y);
         gLastVx = p->x; gLastVy = p->y;
+        gLastInside = r.x >= gDst.l && r.x < gDst.r && r.y >= gDst.t && r.y < gDst.b;
     }
     return ok;
 }
@@ -296,9 +298,12 @@ static i32 WINAPI hk_GetCursorPos(POINT *p)
 static i32 WINAPI hk_SetCursorPos(i32 x, i32 y)
 {
     i32 rx, ry;
-    /* The game does SetCursorPos(GetCursorPos()) every frame. Re-applying a
-     * quantised position would eat slow mouse movement at >1x scale. */
-    if (x == gLastVx && y == gLastVy) return 1;
+    /* The game does SetCursorPos(ClampToScreen(GetCursorPos())) every frame.
+     * Re-applying a quantised position would eat slow mouse movement at >1x
+     * scale, so skip it while the real cursor is inside the picture. If it is
+     * outside (black bars, other monitor) the warp is what keeps it locked in. */
+    if (x == gLastVx && y == gLastVy && gLastInside) return 1;
+    gLastInside = 1;
     virt_to_real(x, y, &rx, &ry);
     rx += (gDst.r - gDst.l) / (2 * GAME_W);
     ry += (gDst.b - gDst.t) / (2 * GAME_H);
@@ -327,8 +332,26 @@ static i32 WINAPI hk_ScreenToClient(void *h, POINT *p)
     return oScreenToClient(h, p);
 }
 
+/*
+ * On WM_KILLFOCUS/WM_SETFOCUS the game calls SpellbinderMouse::InitCursorPosition(1),
+ * which switches from in-game mouse steering to "OS cursor" mode until the mouse
+ * toggle key is pressed. Remember the mode before focus is lost and put it back.
+ */
+#define MOUSE_OBJ 0x0064a0d8
+#define MOUSE_HIDE_FLAG (*(volatile i32 *)(MOUSE_OBJ + 0x14))
+typedef void(__attribute__((thiscall)) * PFN_InitCursorPosition)(void *, i32);
+#define GAME_InitCursorPosition ((PFN_InitCursorPosition)0x00432640)
+static i32 gRestoreMouse;
+
 static i32 WINAPI wnd_proc(void *h, u32 msg, u32 wp, u32 lp)
 {
+    if (msg == 0x8 && cfgRestoreMouse && MOUSE_HIDE_FLAG == 0) gRestoreMouse = 1;
+    if (msg == 0x7 && gRestoreMouse) {
+        i32 r = oWndProc(h, msg, wp, lp);
+        gRestoreMouse = 0;
+        if (MOUSE_HIDE_FLAG == 1) GAME_InitCursorPosition((void *)MOUSE_OBJ, 0);
+        return r;
+    }
     if (msg >= 0x200 && msg <= 0x209) {
         i32 vx, vy;
         real_to_virt((i16)(lp & 0xffff) + gMon.l, (i16)(lp >> 16) + gMon.t, &vx, &vy);
@@ -700,6 +723,7 @@ static void load_config(void)
     cfgZBits = (i32)pGetPrivateProfileIntA("ddfix", "ZBufferBits", 0, ini);
     cfgClear = (i32)pGetPrivateProfileIntA("ddfix", "ClearColor", 0, ini);
     cfgPresent = (i32)pGetPrivateProfileIntA("ddfix", "Present", 0, ini);
+    cfgRestoreMouse = (i32)pGetPrivateProfileIntA("ddfix", "RestoreMouse", 1, ini);
     if (cfgLog) {
         char lp[300];
         memcpy(lp, gameDir, n);
