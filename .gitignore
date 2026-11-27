@@ -1,0 +1,13 @@
+# build artifacts
+*.o
+*.elf
+*.bin
+
+# patched / original game binaries
+*.dll
+*.dll.orig
+
+# runtime log written next to game.dll when Log=1
+ddfix.log
+
+__pycache__/
